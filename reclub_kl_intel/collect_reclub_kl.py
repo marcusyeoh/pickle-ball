@@ -55,6 +55,7 @@ CSV_FIELDS = [
     "url",
     "title",
     "club_name",
+    "club_slug",
     "club_url",
     "date_str",
     "date_iso",
@@ -65,22 +66,34 @@ CSV_FIELDS = [
     "is_peak",
     "duration_hours",
     "is_ended",
+    "is_cancelled",
     "window_bucket",
     "venue_name",
     "address",
     "postcode",
+    "latitude",
+    "longitude",
     "area_region",
     "sub_area",
     "fee_myr",
     "fee_raw",
     "rate_per_hour_myr",
+    "max_players",
+    "num_players",
+    "court_count",
+    "pax_per_court",
+    "pax_per_court_source",
+    "is_singles",
+    "effective_rate_per_hour_myr",
     "dupr_min",
     "dupr_max",
     "skill_raw",
     "skill_bucket",
+    "primary_format",
     "is_dupr_rated",
     "is_king_court",
     "is_social",
+    "is_coaching_or_drill",
     "format_tags",
     "source_type",
     "fetched_at",
@@ -756,51 +769,65 @@ def classify_geography(
     if country and country.upper() not in ("MY", "MYS", "MALAYSIA"):
         return False, None, None, None, f"excluded_country:{country}"
 
+    venue_addr_text = " | ".join(part for part in (address, venue_name) if part)
     loc_text = " | ".join(part for part in (address, venue_name, club_name) if part)
     combined_for_exclusion = f"{loc_text}\n{full_text[:1500]}"
 
     postcode: str | None = None
-    pc_m = re.search(r"\b(\d{5})\b", loc_text)
+    pc_m = re.search(r"\b(\d{5})\b", venue_addr_text or loc_text)
     if pc_m:
         postcode = pc_m.group(1)
 
     # Check excluded regions in venue/address BEFORE generic keyword matching
     for pat, label in EXCLUDED_REGIONS:
-        if re.search(pat, loc_text, re.IGNORECASE):
+        if re.search(pat, venue_addr_text or loc_text, re.IGNORECASE):
             return False, None, None, postcode, f"excluded_region:{label}"
 
     # 1. Explicit KL / Selangor postcode check
     if postcode:
         pc_num = int(postcode)
         if 50000 <= pc_num <= 60999:
-            sub = _match_sub_area(loc_text, KL_CITY_PATTERNS) or "Kuala Lumpur"
+            sub = _match_sub_area(venue_addr_text or loc_text, KL_CITY_PATTERNS) or "Kuala Lumpur"
             return True, "KL City", sub, postcode, None
         if (40000 <= pc_num <= 48999) or (62000 <= pc_num <= 63999) or (68000 <= pc_num <= 68999):
-            sub = _match_sub_area(loc_text, SELANGOR_PATTERNS) or "Selangor / Klang Valley"
+            sub = _match_sub_area(venue_addr_text or loc_text, SELANGOR_PATTERNS) or "Selangor / Klang Valley"
             return True, "Selangor / Klang Valley", sub, postcode, None
         # Non-KL Malaysian postcode (e.g., 10xxx Penang, 80xxx Johor, 30xxx Perak, 75xxx Melaka)
         return False, None, None, postcode, f"excluded_postcode:{postcode}"
 
-    # 2. Match KL City keywords in loc_text
-    kl_sub = _match_sub_area(loc_text, KL_CITY_PATTERNS)
-    if kl_sub:
-        return True, "KL City", kl_sub, postcode, None
+    # 2. Match specific KL City sub-areas on venue + address FIRST (ignoring club_name noise)
+    if venue_addr_text:
+        kl_specific = _match_sub_area(venue_addr_text, KL_CITY_PATTERNS[:-1])
+        if kl_specific:
+            return True, "KL City", kl_specific, postcode, None
 
-    # 3. Match Selangor / Klang Valley keywords in loc_text
-    sel_sub = _match_sub_area(loc_text, SELANGOR_PATTERNS)
-    if sel_sub:
-        return True, "Selangor / Klang Valley", sel_sub, postcode, None
+        has_selangor_kw = bool(re.search(r"\bselangor\b", venue_addr_text, re.IGNORECASE))
+        has_kl_kw = bool(re.search(r"\b(?:kuala lumpur|wilayah persekutuan)\b", venue_addr_text, re.IGNORECASE))
 
-    # 4. Broader text check (exclude non-KL first)
+        # If address says Selangor (or does not claim KL), match specific Selangor sub-areas
+        # before generic Kuala Lumpur checks (fixes e.g. Petaling Jaya, Selangor with "[Kuala Lumpur]" club name)
+        if has_selangor_kw or not has_kl_kw:
+            sel_specific = _match_sub_area(venue_addr_text, SELANGOR_PATTERNS[:-1])
+            if sel_specific:
+                return True, "Selangor / Klang Valley", sel_specific, postcode, None
+
+        if has_kl_kw and not has_selangor_kw:
+            return True, "KL City", "Kuala Lumpur", postcode, None
+
+        sel_any = _match_sub_area(venue_addr_text, SELANGOR_PATTERNS)
+        if sel_any:
+            return True, "Selangor / Klang Valley", sel_any, postcode, None
+
+    # 3. Fallback to club_name + full_text if venue/address were uninformative
     for pat, label in EXCLUDED_REGIONS:
         if re.search(pat, combined_for_exclusion, re.IGNORECASE):
             return False, None, None, postcode, f"excluded_region:{label}"
 
-    kl_sub_broad = _match_sub_area(full_text[:2000], KL_CITY_PATTERNS)
+    kl_sub_broad = _match_sub_area(f"{club_name}\n{full_text[:2000]}", KL_CITY_PATTERNS)
     if kl_sub_broad:
         return True, "KL City", kl_sub_broad, postcode, None
 
-    sel_sub_broad = _match_sub_area(full_text[:2000], SELANGOR_PATTERNS)
+    sel_sub_broad = _match_sub_area(f"{club_name}\n{full_text[:2000]}", SELANGOR_PATTERNS)
     if sel_sub_broad:
         return True, "Selangor / Klang Valley", sel_sub_broad, postcode, None
 
@@ -1064,8 +1091,7 @@ def _parse_meet_from_nuxt(
     if (sport_key and sport_key != "pickleball") or (sport_id is not None and sport_id != 36):
         return None, f"non_pickleball_sport:{sport_key or sport_id}"
 
-    if _parse_bool(meet.get("isCancelled")):
-        return None, "cancelled_meet"
+    is_cancelled = _parse_bool(meet.get("isCancelled"))
 
     title = " ".join(str(meet.get("name") or "").split())
     notes = str(meet.get("notes") or "")
@@ -1073,7 +1099,7 @@ def _parse_meet_from_nuxt(
         return None, "missing_title"
 
     club_name = " ".join(str(group.get("name") or "").split())
-    slug = str(group.get("slug") or "").lstrip("@")
+    slug = str(group.get("slug") or "").lstrip("@").lower()
     club_url = f"https://reclub.co/clubs/@{slug}" if slug else ""
 
     # Timestamp & duration in MYT (UTC+8)
@@ -1119,6 +1145,34 @@ def _parse_meet_from_nuxt(
     locality = " ".join(str(loc_obj.get("locality") or "").split())
     country = " ".join(str(loc_obj.get("country") or "").split())
 
+    raw_lat = loc_obj.get("latitude")
+    raw_lng = loc_obj.get("longitude")
+    latitude: float | None = None
+    longitude: float | None = None
+    try:
+        if raw_lat is not None and raw_lng is not None:
+            f_lat = float(raw_lat)
+            f_lng = float(raw_lng)
+            if 1.0 <= f_lat <= 7.5 and 99.0 <= f_lng <= 120.0:
+                latitude = round(f_lat, 6)
+                longitude = round(f_lng, 6)
+    except (TypeError, ValueError):
+        pass
+
+    num_players: int | None = None
+    raw_np = meet.get("numPlayers")
+    if isinstance(raw_np, (int, float)) and not isinstance(raw_np, bool) and raw_np >= 0:
+        num_players = int(raw_np)
+    elif isinstance(meet.get("players"), list):
+        num_players = len(meet["players"])
+
+    max_players: int | None = None
+    for mp_key in ("maxPlayers", "playerLimit", "spots"):
+        raw_mp = meet.get(mp_key)
+        if isinstance(raw_mp, (int, float)) and not isinstance(raw_mp, bool) and raw_mp > 0:
+            max_players = int(raw_mp)
+            break
+
     addr_for_geo = (
         ", ".join(p for p in (address, locality) if p and p.lower() not in address.lower())
         if address
@@ -1129,6 +1183,9 @@ def _parse_meet_from_nuxt(
     )
     if not is_kl_valid:
         return None, excl_reason or "non_kl"
+    if latitude is not None and longitude is not None and not (2.4 <= latitude <= 3.6 and 101.0 <= longitude <= 102.2):
+        # Reject out-of-KL coordinates even if text matched ambiguously
+        return None, f"excluded_coords:{latitude},{longitude}"
 
     # Fee parsing with exact feeType rules:
     # feeType 2 = Per Player; feeType 3 = Total/Split court fee (do NOT use feeAmount as per-player!);
@@ -1174,11 +1231,27 @@ def _parse_meet_from_nuxt(
     is_dupr_rated, is_king_court, is_social, format_tags = extract_format_tags(title, notes)
     window_bucket = classify_window_bucket(date_iso, is_ended, ref_date, days)
 
+    from db_store import derive_court_density_and_format
+
+    density = derive_court_density_and_format({
+        "title": title,
+        "notes": notes,
+        "max_players": max_players,
+        "duration_hours": duration_hours,
+        "fee_myr": fee_myr,
+        "rate_per_hour_myr": rate_per_hour_myr,
+        "format_tags": format_tags,
+        "is_dupr_rated": is_dupr_rated,
+        "is_king_court": is_king_court,
+        "is_social": is_social,
+    })
+
     record = {
         "meet_code": meet_code,
         "url": canonical_url,
         "title": title,
         "club_name": club_name,
+        "club_slug": slug or None,
         "club_url": club_url,
         "date_str": date_str,
         "date_iso": date_iso,
@@ -1189,23 +1262,38 @@ def _parse_meet_from_nuxt(
         "is_peak": is_peak,
         "duration_hours": duration_hours,
         "is_ended": is_ended,
+        "is_cancelled": is_cancelled,
         "window_bucket": window_bucket,
         "venue_name": venue_name,
         "address": address,
         "postcode": postcode,
+        "latitude": latitude,
+        "longitude": longitude,
         "area_region": area_region,
         "sub_area": sub_area,
         "fee_myr": fee_myr,
         "fee_raw": fee_raw,
         "rate_per_hour_myr": rate_per_hour_myr,
+        "max_players": density["max_players"],
+        "num_players": num_players,
+        "court_count": density["court_count"],
+        "pax_per_court": density["pax_per_court"],
+        "pax_per_court_source": density["pax_per_court_source"],
+        "is_singles": density["is_singles"],
+        "play_time_ratio": density["play_time_ratio"],
+        "effective_play_hours": density["effective_play_hours"],
+        "effective_rate_per_hour_myr": density["effective_rate_per_hour_myr"],
         "dupr_min": dupr_min,
         "dupr_max": dupr_max,
         "skill_raw": skill_raw,
         "skill_bucket": skill_bucket,
+        "primary_format": density["primary_format"],
         "is_dupr_rated": is_dupr_rated,
         "is_king_court": is_king_court,
         "is_social": is_social,
+        "is_coaching_or_drill": density["is_coaching_or_drill"],
         "format_tags": ", ".join(format_tags),
+        "notes": notes[:2000],
         "source_type": source_type,
         "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -1306,12 +1394,28 @@ def parse_meet_page(
     dupr_min, dupr_max, skill_raw, skill_bucket = parse_dupr_and_skill("", title, clean_text)
     is_dupr_rated, is_king_court, is_social, format_tags = extract_format_tags(title, clean_text)
     window_bucket = classify_window_bucket(date_iso, is_ended, ref_date, days)
+    is_cancelled = bool(re.search(r"this\s+meet\s+(?:has\s+been\s+|is\s+)cancel", clean_text, re.IGNORECASE))
+
+    from db_store import derive_court_density_and_format, extract_club_slug
+
+    density = derive_court_density_and_format({
+        "title": title,
+        "notes": clean_text[:2000],
+        "duration_hours": duration_hours,
+        "fee_myr": fee_myr,
+        "rate_per_hour_myr": rate_per_hour_myr,
+        "format_tags": format_tags,
+        "is_dupr_rated": is_dupr_rated,
+        "is_king_court": is_king_court,
+        "is_social": is_social,
+    })
 
     record = {
         "meet_code": meet_code,
         "url": canonical_url,
         "title": title,
         "club_name": "",
+        "club_slug": extract_club_slug(club_url),
         "club_url": club_url,
         "date_str": date_str,
         "date_iso": date_iso,
@@ -1322,23 +1426,38 @@ def parse_meet_page(
         "is_peak": is_peak,
         "duration_hours": duration_hours,
         "is_ended": is_ended,
+        "is_cancelled": is_cancelled,
         "window_bucket": window_bucket,
         "venue_name": venue_name,
         "address": address,
         "postcode": postcode,
+        "latitude": None,
+        "longitude": None,
         "area_region": area_region,
         "sub_area": sub_area,
         "fee_myr": fee_myr,
         "fee_raw": fee_raw,
         "rate_per_hour_myr": rate_per_hour_myr,
+        "max_players": density["max_players"],
+        "num_players": None,
+        "court_count": density["court_count"],
+        "pax_per_court": density["pax_per_court"],
+        "pax_per_court_source": density["pax_per_court_source"],
+        "is_singles": density["is_singles"],
+        "play_time_ratio": density["play_time_ratio"],
+        "effective_play_hours": density["effective_play_hours"],
+        "effective_rate_per_hour_myr": density["effective_rate_per_hour_myr"],
         "dupr_min": dupr_min,
         "dupr_max": dupr_max,
         "skill_raw": skill_raw,
         "skill_bucket": skill_bucket,
+        "primary_format": density["primary_format"],
         "is_dupr_rated": is_dupr_rated,
         "is_king_court": is_king_court,
         "is_social": is_social,
+        "is_coaching_or_drill": density["is_coaching_or_drill"],
         "format_tags": ", ".join(format_tags),
+        "notes": clean_text[:2000],
         "source_type": source_type,
         "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -1393,116 +1512,211 @@ def write_outputs(records: list[dict[str, Any]], out_dir: Path) -> tuple[Path, P
 
 
 def run_collection(args: argparse.Namespace) -> int:
-    ref_date = date.fromisoformat(args.start_date)
-    seeds_path = Path(args.seeds)
+    start_date_str = args.start_date or datetime.now(MYT).date().isoformat()
+    ref_date = date.fromisoformat(start_date_str)
+    snapshot_date_str = ref_date.isoformat()
+    seeds_path = Path(args.seeds) if args.seeds else None
     out_dir = Path(args.out_dir)
 
-    club_urls_raw, meet_urls_raw, extra_urls_raw = load_seeds(seeds_path)
+    db_conn = None
+    run_id: int | None = None
+    if args.db:
+        from db_store import (
+            finish_run,
+            get_active_club_urls,
+            get_tracked_upcoming_meet_urls,
+            init_db,
+            seed_clubs_from_json,
+            start_run,
+            upsert_meet_and_snapshot,
+        )
 
-    meet_targets: dict[str, tuple[str, str]] = {}
-    for raw_u in meet_urls_raw:
-        norm = normalize_meet_url(raw_u)
-        if norm:
-            c_url, code = norm
-            meet_targets.setdefault(c_url, (code, "seed_meet"))
+        db_conn = init_db(Path(args.db))
+        if seeds_path and seeds_path.exists():
+            # Seed only if clubs table is empty so discovered clubs remain canonical
+            existing_club_cnt = db_conn.execute("SELECT COUNT(*) FROM clubs").fetchone()[0]
+            if existing_club_cnt == 0:
+                seed_clubs_from_json(db_conn, seeds_path)
+        run_id = start_run(db_conn, "daily", snapshot_date_str)
 
-    club_targets: set[str] = set()
-    for raw_c in club_urls_raw:
-        c_norm = normalize_club_url(raw_c)
-        if c_norm:
-            club_targets.add(c_norm)
+    try:
+        club_urls_raw: list[str] = []
+        meet_urls_raw: list[str] = []
+        extra_urls_raw: list[str] = []
+        if seeds_path and seeds_path.exists():
+            club_urls_raw, meet_urls_raw, extra_urls_raw = load_seeds(seeds_path)
 
-    fetcher = PoliteFetcher(delay_sec=args.delay, timeout_sec=12.0, retries=1)
+        meet_targets: dict[str, tuple[str, str]] = {}
+        if db_conn is not None:
+            for tracked_url, tracked_code in get_tracked_upcoming_meet_urls(db_conn, snapshot_date_str):
+                norm = normalize_meet_url(tracked_url)
+                if norm:
+                    meet_targets.setdefault(norm[0], (norm[1], "db_tracked"))
 
-    club_fetch_errors = 0
-    if args.discover_from_clubs:
-        for hub_u in extra_urls_raw:
-            html_txt, _st, _err = fetcher.fetch(hub_u)
-            if html_txt:
-                m_found, c_found = harvest_reclub_links(html_txt, hub_u)
-                for m_u in m_found:
-                    norm = normalize_meet_url(m_u)
-                    if norm:
-                        meet_targets.setdefault(norm[0], (norm[1], "hub_harvest"))
-                club_targets.update(c_found)
+        for raw_u in meet_urls_raw:
+            norm = normalize_meet_url(raw_u)
+            if norm:
+                c_url, code = norm
+                meet_targets.setdefault(c_url, (code, "seed_meet"))
 
-        if club_targets:
-            total_clubs = len(club_targets)
-            print(
-                f"Discovering meets from {total_clubs} club pages (max_workers={args.max_workers})...",
-                flush=True,
-            )
-            done_clubs = 0
-            with ThreadPoolExecutor(max_workers=args.max_workers) as pool:
-                fut_map = {pool.submit(fetcher.fetch, cu): cu for cu in sorted(club_targets)}
-                for fut in as_completed(fut_map):
-                    done_clubs += 1
-                    html_txt, _st, err = fut.result()
-                    if err or not html_txt:
-                        club_fetch_errors += 1
-                    else:
-                        m_found, _ = harvest_reclub_links(html_txt)
-                        for m_u in m_found:
-                            norm = normalize_meet_url(m_u)
-                            if norm:
-                                meet_targets.setdefault(norm[0], (norm[1], "club_harvest"))
-                    if done_clubs % 100 == 0 or done_clubs == total_clubs:
-                        print(
-                            f"  Clubs scanned: {done_clubs}/{total_clubs} (total unique meets: {len(meet_targets)}, errors: {club_fetch_errors})",
-                            flush=True,
-                        )
+        club_targets: set[str] = set()
+        if db_conn is not None:
+            for cu in get_active_club_urls(db_conn):
+                c_norm = normalize_club_url(cu)
+                if c_norm:
+                    club_targets.add(c_norm)
+        for raw_c in club_urls_raw:
+            c_norm = normalize_club_url(raw_c)
+            if c_norm:
+                club_targets.add(c_norm)
 
-    total_meets = len(meet_targets)
-    print(f"Total unique candidate meet URLs to fetch: {total_meets}", flush=True)
+        sorted_clubs = sorted(club_targets)
+        if args.limit_clubs and args.limit_clubs > 0:
+            sorted_clubs = sorted_clubs[: args.limit_clubs]
 
-    records_by_url: dict[str, dict[str, Any]] = {}
-    excluded_counts: dict[str, int] = {}
-    done_meets = 0
+        fetcher = PoliteFetcher(delay_sec=args.delay, timeout_sec=12.0, retries=1)
 
-    with ThreadPoolExecutor(max_workers=args.max_workers) as pool:
-        fut_map = {
-            pool.submit(fetcher.fetch, c_url): (c_url, code, src)
-            for c_url, (code, src) in sorted(meet_targets.items())
-        }
-        for fut in as_completed(fut_map):
-            done_meets += 1
-            c_url, code, src = fut_map[fut]
-            html_txt, _st, err = fut.result()
-            if err or not html_txt:
-                excluded_counts["fetch_error"] = excluded_counts.get("fetch_error", 0) + 1
-            else:
-                rec, excl_reason = parse_meet_page(
-                    html_txt, c_url, code, src, ref_date, args.days
-                )
-                if rec is None:
-                    reason_key = excl_reason or "excluded_other"
-                    excluded_counts[reason_key] = excluded_counts.get(reason_key, 0) + 1
-                else:
-                    records_by_url[c_url] = rec
+        club_fetch_errors = 0
+        clubs_scanned = 0
+        if args.discover_from_clubs:
+            for hub_u in extra_urls_raw:
+                html_txt, _st, _err = fetcher.fetch(hub_u)
+                if html_txt:
+                    m_found, c_found = harvest_reclub_links(html_txt, hub_u)
+                    for m_u in m_found:
+                        norm = normalize_meet_url(m_u)
+                        if norm:
+                            meet_targets.setdefault(norm[0], (norm[1], "hub_harvest"))
+                    if not (args.limit_clubs and args.limit_clubs > 0):
+                        club_targets.update(c_found)
+                        sorted_clubs = sorted(club_targets)
 
-            if done_meets % 100 == 0 or done_meets == total_meets:
+            if sorted_clubs:
+                total_clubs = len(sorted_clubs)
                 print(
-                    f"  Meets processed: {done_meets}/{total_meets} (kept: {len(records_by_url)})",
+                    f"Discovering meets from {total_clubs} club pages (max_workers={args.max_workers})...",
                     flush=True,
                 )
+                done_clubs = 0
+                with ThreadPoolExecutor(max_workers=args.max_workers) as pool:
+                    fut_map = {pool.submit(fetcher.fetch, cu): cu for cu in sorted_clubs}
+                    for fut in as_completed(fut_map):
+                        done_clubs += 1
+                        clubs_scanned += 1
+                        cu = fut_map[fut]
+                        html_txt, _st, err = fut.result()
+                        if err or not html_txt:
+                            club_fetch_errors += 1
+                        else:
+                            m_found, _ = harvest_reclub_links(html_txt)
+                            for m_u in m_found:
+                                norm = normalize_meet_url(m_u)
+                                if norm:
+                                    meet_targets.setdefault(norm[0], (norm[1], "club_harvest"))
+                            if db_conn is not None:
+                                from db_store import extract_club_slug, now_utc_iso
 
-    records = list(records_by_url.values())
-    json_path, csv_path = write_outputs(records, out_dir)
+                                c_slug = extract_club_slug(cu)
+                                if c_slug:
+                                    db_conn.execute(
+                                        "UPDATE clubs SET last_crawled_at = ? WHERE club_slug = ?",
+                                        (now_utc_iso(), c_slug),
+                                    )
+                        if done_clubs % 100 == 0 or done_clubs == total_clubs:
+                            print(
+                                f"  Clubs scanned: {done_clubs}/{total_clubs} (total unique meets: {len(meet_targets)}, errors: {club_fetch_errors})",
+                                flush=True,
+                            )
 
-    by_bucket: dict[str, int] = {}
-    by_region: dict[str, int] = {}
-    for r in records:
-        by_bucket[r["window_bucket"]] = by_bucket.get(r["window_bucket"], 0) + 1
-        by_region[r["area_region"]] = by_region.get(r["area_region"], 0) + 1
+        meet_items = sorted(meet_targets.items())
+        if args.limit_meets and args.limit_meets > 0:
+            meet_items = meet_items[: args.limit_meets]
 
-    print(f"Kept Greater KL / Klang Valley meets: {len(records)}")
-    print(f"  By window_bucket: {json.dumps(by_bucket, ensure_ascii=False)}")
-    print(f"  By area_region:   {json.dumps(by_region, ensure_ascii=False)}")
-    print(f"Excluded / failed counts: {json.dumps(excluded_counts, ensure_ascii=False)}")
-    print(f"Club fetch errors: {club_fetch_errors}")
-    print(f"Wrote JSON: {json_path}")
-    print(f"Wrote CSV:  {csv_path}")
-    return 0
+        total_meets = len(meet_items)
+        print(f"Total unique candidate meet URLs to fetch: {total_meets}", flush=True)
+
+        records_by_url: dict[str, dict[str, Any]] = {}
+        excluded_counts: dict[str, int] = {}
+        done_meets = 0
+
+        with ThreadPoolExecutor(max_workers=args.max_workers) as pool:
+            fut_map = {
+                pool.submit(fetcher.fetch, c_url): (c_url, code, src)
+                for c_url, (code, src) in meet_items
+            }
+            for fut in as_completed(fut_map):
+                done_meets += 1
+                c_url, code, src = fut_map[fut]
+                html_txt, _st, err = fut.result()
+                if err or not html_txt:
+                    excluded_counts["fetch_error"] = excluded_counts.get("fetch_error", 0) + 1
+                else:
+                    rec, excl_reason = parse_meet_page(
+                        html_txt, c_url, code, src, ref_date, args.days
+                    )
+                    if rec is None:
+                        reason_key = excl_reason or "excluded_other"
+                        excluded_counts[reason_key] = excluded_counts.get(reason_key, 0) + 1
+                    else:
+                        records_by_url[c_url] = rec
+
+                if done_meets % 100 == 0 or done_meets == total_meets:
+                    print(
+                        f"  Meets processed: {done_meets}/{total_meets} (kept: {len(records_by_url)})",
+                        flush=True,
+                    )
+
+        records = list(records_by_url.values())
+
+        db_upserted = 0
+        if db_conn is not None:
+            for rec in records:
+                upsert_meet_and_snapshot(db_conn, rec, snapshot_date=snapshot_date_str)
+                db_upserted += 1
+            db_conn.commit()
+            print(f"Upserted {db_upserted} meets & snapshots into SQLite DB: {args.db}")
+
+        if not args.skip_flat_files:
+            json_path, csv_path = write_outputs(records, out_dir)
+            print(f"Wrote JSON: {json_path}")
+            print(f"Wrote CSV:  {csv_path}")
+
+        by_bucket: dict[str, int] = {}
+        by_region: dict[str, int] = {}
+        for r in records:
+            by_bucket[r["window_bucket"]] = by_bucket.get(r["window_bucket"], 0) + 1
+            by_region[r["area_region"]] = by_region.get(r["area_region"], 0) + 1
+
+        print(f"Kept Greater KL / Klang Valley meets: {len(records)}")
+        print(f"  By window_bucket: {json.dumps(by_bucket, ensure_ascii=False)}")
+        print(f"  By area_region:   {json.dumps(by_region, ensure_ascii=False)}")
+        print(f"Excluded / failed counts: {json.dumps(excluded_counts, ensure_ascii=False)}")
+        print(f"Club fetch errors: {club_fetch_errors}")
+
+        if db_conn is not None and run_id is not None:
+            fetch_errs = club_fetch_errors + excluded_counts.get("fetch_error", 0)
+            status = "ok" if db_upserted > 0 else "partial"
+            finish_run(
+                db_conn,
+                run_id,
+                clubs_scanned=clubs_scanned,
+                meets_fetched=total_meets,
+                meets_upserted=db_upserted,
+                snapshots_written=db_upserted,
+                fetch_errors=fetch_errs,
+                status=status,
+                notes=json.dumps({"by_bucket": by_bucket, "excluded": excluded_counts}, ensure_ascii=False)[:1000],
+            )
+        return 0
+    except Exception as exc:
+        if db_conn is not None and run_id is not None:
+            from db_store import finish_run
+
+            finish_run(db_conn, run_id, status="failed", notes=str(exc)[:500])
+        raise
+    finally:
+        if db_conn is not None:
+            db_conn.close()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1511,8 +1725,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--start-date",
-        default="2026-12-17",
-        help="Start date of primary target window in YYYY-MM-DD (default: 2026-12-17)",
+        default=None,
+        help="Start date of primary target window in YYYY-MM-DD (default: today in MYT)",
     )
     p.add_argument(
         "--days",
@@ -1526,9 +1740,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to seed_urls.json (default: reclub_kl_intel/data/seed_urls.json)",
     )
     p.add_argument(
+        "--db",
+        default=None,
+        help="Optional SQLite DB path to read clubs/tracked meets and upsert meets + snapshots",
+    )
+    p.add_argument(
         "--out-dir",
         default="reclub_kl_intel/data",
         help="Output directory for kl_meets_raw.json and kl_meets_raw.csv",
+    )
+    p.add_argument(
+        "--skip-flat-files",
+        action="store_true",
+        help="Skip writing kl_meets_raw.json and kl_meets_raw.csv (useful when writing directly to --db)",
     )
     p.add_argument(
         "--max-workers",
@@ -1541,6 +1765,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.3,
         help="Polite delay in seconds between HTTP requests (default: 0.3)",
+    )
+    p.add_argument(
+        "--limit-clubs",
+        type=int,
+        default=0,
+        help="Cap number of clubs scanned (0 = unlimited, useful for smoke tests)",
+    )
+    p.add_argument(
+        "--limit-meets",
+        type=int,
+        default=0,
+        help="Cap number of candidate meets fetched (0 = unlimited, useful for smoke tests)",
     )
     p.add_argument(
         "--discover-from-clubs",

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Greater KL Pickleball Club Discovery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/pickleball-intel
+ExecStart=/bin/bash /opt/pickleball-intel/deploy_ec2/run_weekly_discovery.sh
+StandardOutput=journal
+StandardError=journal

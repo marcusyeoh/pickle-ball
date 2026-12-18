@@ -1,0 +1,12 @@
+# Cron fallback if you prefer crontab over systemd timers
+# Note: EC2 runs in UTC by default (00:00 UTC = 08:00 MYT; Sun 19:00 UTC = Mon 03:00 MYT)
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WEB_ROOT=/var/www/html
+
+# Daily 08:00 MYT: collect T+0..T+3+, export atomic market_insights_data.json, backup SQLite
+0 0 * * * /opt/pickleball-intel/deploy_ec2/run_daily.sh
+
+# Weekly Monday 03:00 MYT: discover new KL/Selangor clubs on Reclub
+0 19 * * 0 /opt/pickleball-intel/deploy_ec2/run_weekly_discovery.sh

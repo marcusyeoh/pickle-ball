@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Greater KL Pickleball Market Collection & JSON Export
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/pickleball-intel
+Environment=WEB_ROOT=/var/www/html
+ExecStart=/bin/bash /opt/pickleball-intel/deploy_ec2/run_daily.sh
+StandardOutput=journal
+StandardError=journal

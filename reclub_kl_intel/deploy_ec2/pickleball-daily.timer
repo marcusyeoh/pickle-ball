@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Greater KL Pickleball Collection daily at 08:00 MYT (00:00 UTC)
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
